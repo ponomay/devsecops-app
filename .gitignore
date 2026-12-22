@@ -1,0 +1,36 @@
+# macOS
+.DS_Store
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Credentials and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+credentials
+.aws/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+crash.log
+
+# Security reports
+reports/
+
+# Go build artifacts
+bin/
+*.test
+coverage.out
+
+# IDE settings
+.idea/
+.vscode/
