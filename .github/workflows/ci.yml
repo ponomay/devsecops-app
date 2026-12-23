@@ -1,0 +1,255 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan history reachable from this revision
+        run: |
+          docker run --rm --network=none \
+            --volume "$GITHUB_WORKSPACE:/repo:ro" --workdir /repo \
+            --env GIT_CONFIG_COUNT=1 \
+            --env GIT_CONFIG_KEY_0=safe.directory \
+            --env GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --log-opts=HEAD --redact --exit-code 1 --ignore-gitleaks-allow .
+
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan the Go app with registry and local rules
+        run: |
+          test -s security/semgrep/env-taint.yml
+          test -s app/main.go
+          report="$RUNNER_TEMP/semgrep.json"
+          result=0
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE/app:/src:ro" --workdir /src \
+            --volume "$GITHUB_WORKSPACE/security/semgrep:/rules:ro" \
+            semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+            semgrep scan --config p/golang --config /rules/env-taint.yml \
+              --metrics=off --disable-version-check --disable-nosem \
+              --strict --error --json . > "$report" || result=$?
+
+          # Keep source excerpts out of the public log. Preserve the scanner exit code.
+          jq '{scanned: .paths.scanned, errors: (.errors | length),
+               findings: [.results[] | {rule: .check_id, file: .path, line: .start.line}]}' "$report"
+          if (( result != 0 )); then
+            exit "$result"
+          fi
+          if ! jq -e 'any(.paths.scanned[]; . == "main.go" or . == "./main.go" or . == "/src/main.go")' "$report" >/dev/null; then
+            echo "Semgrep did not scan app/main.go"
+            exit 1
+          fi
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Block Dockerfile warnings and errors
+        run: |
+          docker run --rm --network=none -i \
+            hadolint/hadolint@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569 \
+            hadolint --disable-ignore-pragma --failure-threshold warning - < app/Dockerfile
+
+  iac:
+    name: Terraform security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Terraform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare local scanner inputs
+        run: |
+          for file in main.tf iam.tf storage.tf; do
+            test -s "infrastructure/$file" && test ! -L "infrastructure/$file" || exit 1
+          done
+          printf '%s\n' 'ami_id = "ami-00000000000000000"' > "$RUNNER_TEMP/scan.tfvars"
+
+      - name: Block unexpected Checkov findings
+        run: |
+          report="$RUNNER_TEMP/checkov.json"
+          rc=0
+          docker run --rm --network=none \
+            --volume "$GITHUB_WORKSPACE/infrastructure:/src:ro" --workdir /src \
+            --volume "$RUNNER_TEMP/scan.tfvars:/scan.tfvars:ro" \
+            bridgecrew/checkov@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc \
+            --directory /src --framework terraform --var-file /scan.tfvars \
+            --skip-download --output json > "$report" || rc=$?
+          if (( rc > 1 )); then exit "$rc"; fi
+
+          # Static lab only. Review each exception before any infrastructure deployment.
+          # Remove entries as they are resolved. Offline Checkov omits severity.
+          jq -es --argjson rc "$rc" '
+            if length != 1 then error("Expected one Checkov report") else .[0] end |
+            [
+              ["CKV2_AWS_11","aws_vpc.lab"],
+              ["CKV2_AWS_41","aws_instance.lab"],
+              ["CKV2_AWS_61","aws_s3_bucket.lab"],
+              ["CKV2_AWS_62","aws_s3_bucket.lab"],
+              ["CKV2_AWS_64","aws_kms_key.storage"],
+              ["CKV_AWS_126","aws_instance.lab"],
+              ["CKV_AWS_135","aws_instance.lab"],
+              ["CKV_AWS_144","aws_s3_bucket.lab"],
+              ["CKV_AWS_18","aws_s3_bucket.lab"]
+            ] as $baseline |
+            [.results.failed_checks[] | [.check_id, .resource]] as $failures |
+            if .summary.parsing_errors != 0 or .summary.skipped != 0
+              or (.summary.resource_count | type) != "number" or .summary.resource_count < 1
+              or .summary.failed != ($failures | length)
+              or (($rc == 1) != (.summary.failed > 0))
+            then error("Incomplete or inconsistent Checkov scan") else . end |
+            {summary: .summary, unexpected: ($failures - $baseline)} |
+            ., (.unexpected | length == 0)
+          ' "$report"
+
+      - name: Block HIGH and CRITICAL Terraform misconfigurations
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/scan.tfvars"
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE/infrastructure:/src:ro" \
+            --volume "$RUNNER_TEMP/scan.tfvars:/scan.tfvars:ro" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            config --misconfig-scanners terraform --tf-vars /scan.tfvars \
+              --severity HIGH,CRITICAL --include-non-failures --exit-code 1 --format json /src > "$RUNNER_TEMP/trivy-iac.json" || {
+                jq -r '.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") |
+                  [.ID, .Severity, .CauseMetadata.Resource] | @tsv' "$RUNNER_TEMP/trivy-iac.json"
+                exit 1
+              }
+          jq -e 'any(.Results[]; .Type == "terraform")' "$RUNNER_TEMP/trivy-iac.json" >/dev/null
+
+  test-and-build:
+    name: Test and build
+    needs: [gitleaks, semgrep, hadolint, iac]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Go static checks and tests
+        run: |
+          docker run --rm \
+            --network=none \
+            --volume "$GITHUB_WORKSPACE/app:/src:ro" \
+            --workdir /src \
+            --env CGO_ENABLED=0 \
+            golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe \
+            sh -ec '
+              go vet ./...
+              go test -v -cover ./...
+            '
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg VERSION="$GITHUB_SHA" \
+            --tag "devsecops-app:$GITHUB_SHA" \
+            ./app
+
+      - name: Scan image with Trivy before startup
+        run: |
+          archive="$RUNNER_TEMP/image.tar"
+          docker image save --output "$archive" "devsecops-app:$GITHUB_SHA"
+          docker run --rm \
+            --mount "type=bind,src=$archive,dst=/image.tar,readonly" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --input /image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --exit-code 1
+
+      - name: Start application
+        id: start
+        run: |
+          docker run \
+            --detach \
+            --name ci-app \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --memory=64m \
+            --cpus=0.5 \
+            --publish 127.0.0.1:8080:8080 \
+            "devsecops-app:$GITHUB_SHA"
+
+      - name: Run smoke tests
+        run: |
+          set -euo pipefail
+          BASE_URL="http://127.0.0.1:8080"
+          curl -fsS --retry 5 --retry-connrefused --retry-delay 1 \
+            --max-time 5 "$BASE_URL/health" >/dev/null
+          check_endpoint() {
+            local endpoint="$1" expected="$2" code
+            code=$(curl -sS --max-time 5 -o "$RUNNER_TEMP/body" \
+              -w '%{http_code}' "$BASE_URL/$endpoint")
+            [[ "$code" == 200 ]] || { echo "Unexpected HTTP $code on /$endpoint"; return 1; }
+            [[ "$(cat "$RUNNER_TEMP/body")" == "$expected" ]] || { echo "Unexpected body on /$endpoint"; return 1; }
+            echo "Passed /$endpoint"
+          }
+          check_endpoint health healthy
+          check_endpoint ready ready
+          check_endpoint version "$GITHUB_SHA"
+
+      - name: Container logs
+        if: failure() && steps.start.outcome == 'success'
+        run: docker logs --tail 30 ci-app
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f ci-app || true
+          rm -f "$RUNNER_TEMP/image.tar" "$RUNNER_TEMP/body"
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [gitleaks, semgrep, hadolint, iac, test-and-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key) = \(.value.result)"' <<< "$RESULTS"
+          jq -e 'keys == ["gitleaks","hadolint","iac","semgrep","test-and-build"] and all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null

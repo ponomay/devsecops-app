@@ -1,0 +1,13 @@
+rules:
+  - id: environment-data-leak
+    languages: [go]
+    severity: HIGH
+    message: Environment data reaches standard output and may expose credentials.
+    mode: taint
+
+    pattern-sources:
+      - pattern: os.Environ()
+
+    pattern-sinks:
+      - pattern: fmt.Println(...)
+
