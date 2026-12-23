@@ -86,9 +86,79 @@ jobs:
             hadolint/hadolint@sha256:fcfb13bca1f605f3eb57d6afe57feb3451d1d4cbdfee1d3bdeeb3e7275b0f569 \
             hadolint --disable-ignore-pragma --failure-threshold warning - < app/Dockerfile
 
+  iac:
+    name: Terraform security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Terraform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare local scanner inputs
+        run: |
+          for file in main.tf iam.tf storage.tf; do
+            test -s "infrastructure/$file" && test ! -L "infrastructure/$file" || exit 1
+          done
+          printf '%s\n' 'ami_id = "ami-00000000000000000"' > "$RUNNER_TEMP/scan.tfvars"
+
+      - name: Block unexpected Checkov findings
+        run: |
+          report="$RUNNER_TEMP/checkov.json"
+          rc=0
+          docker run --rm --network=none \
+            --volume "$GITHUB_WORKSPACE/infrastructure:/src:ro" --workdir /src \
+            --volume "$RUNNER_TEMP/scan.tfvars:/scan.tfvars:ro" \
+            bridgecrew/checkov@sha256:acd111fb24e3d81856817aa2fbd113f39f0d40fcc895fb7670e5421731a053bc \
+            --directory /src --framework terraform --var-file /scan.tfvars \
+            --skip-download --output json > "$report" || rc=$?
+          if (( rc > 1 )); then exit "$rc"; fi
+
+          # Static lab only. Review each exception before any infrastructure deployment.
+          # Remove entries as they are resolved. Offline Checkov omits severity.
+          jq -es --argjson rc "$rc" '
+            if length != 1 then error("Expected one Checkov report") else .[0] end |
+            [
+              ["CKV2_AWS_11","aws_vpc.lab"],
+              ["CKV2_AWS_41","aws_instance.lab"],
+              ["CKV2_AWS_61","aws_s3_bucket.lab"],
+              ["CKV2_AWS_62","aws_s3_bucket.lab"],
+              ["CKV2_AWS_64","aws_kms_key.storage"],
+              ["CKV_AWS_126","aws_instance.lab"],
+              ["CKV_AWS_135","aws_instance.lab"],
+              ["CKV_AWS_144","aws_s3_bucket.lab"],
+              ["CKV_AWS_18","aws_s3_bucket.lab"]
+            ] as $baseline |
+            [.results.failed_checks[] | [.check_id, .resource]] as $failures |
+            if .summary.parsing_errors != 0 or .summary.skipped != 0
+              or (.summary.resource_count | type) != "number" or .summary.resource_count < 1
+              or .summary.failed != ($failures | length)
+              or (($rc == 1) != (.summary.failed > 0))
+            then error("Incomplete or inconsistent Checkov scan") else . end |
+            {summary: .summary, unexpected: ($failures - $baseline)} |
+            ., (.unexpected | length == 0)
+          ' "$report"
+
+      - name: Block HIGH and CRITICAL Terraform misconfigurations
+        if: success() || failure()
+        run: |
+          test -s "$RUNNER_TEMP/scan.tfvars"
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE/infrastructure:/src:ro" \
+            --volume "$RUNNER_TEMP/scan.tfvars:/scan.tfvars:ro" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            config --misconfig-scanners terraform --tf-vars /scan.tfvars \
+              --severity HIGH,CRITICAL --include-non-failures --exit-code 1 --format json /src > "$RUNNER_TEMP/trivy-iac.json" || {
+                jq -r '.Results[]?.Misconfigurations[]? | select(.Status == "FAIL") |
+                  [.ID, .Severity, .CauseMetadata.Resource] | @tsv' "$RUNNER_TEMP/trivy-iac.json"
+                exit 1
+              }
+          jq -e 'any(.Results[]; .Type == "terraform")' "$RUNNER_TEMP/trivy-iac.json" >/dev/null
+
   test-and-build:
     name: Test and build
-    needs: [gitleaks, semgrep, hadolint]
+    needs: [gitleaks, semgrep, hadolint, iac]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -172,7 +242,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [gitleaks, semgrep, hadolint, test-and-build]
+    needs: [gitleaks, semgrep, hadolint, iac, test-and-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
@@ -182,4 +252,4 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key) = \(.value.result)"' <<< "$RESULTS"
-          jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null
+          jq -e 'keys == ["gitleaks","hadolint","iac","semgrep","test-and-build"] and all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null
