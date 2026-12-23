@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -22,6 +23,7 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/unknown", 404, ""},
 		{"POST", "/health", 405, ""},
 		{"DELETE", "/", 405, ""},
+		{"POST", "/info", 405, ""},
 	}
 
 	for _, tc := range tests {
@@ -42,5 +44,50 @@ func TestRoutes(t *testing.T) {
 					tc.body, recorder.Body.String())
 			}
 		})
+	}
+}
+func TestInfo(t *testing.T) {
+	originalVersion := version
+
+	t.Cleanup(func() {
+		version = originalVersion
+	})
+
+	version = "test-release-123"
+
+	handler := routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/info", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.ServeHTTP(recorder, req)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", recorder.Code)
+	}
+
+	if recorder.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected Content-Type: %s",
+			recorder.Header().Get("Content-Type"))
+	}
+
+	var info map[string]string
+
+	if err := json.Unmarshal(recorder.Body.Bytes(), &info); err != nil {
+		t.Fatalf("invalid JSON response: %v", err)
+	}
+
+	if info["application"] != "devsecops-app" {
+		t.Errorf("unexpected application name: %s",
+			info["application"])
+	}
+
+	if info["version"] != "test-release-123" {
+		t.Errorf("unexpected version: %s", info["version"])
+	}
+
+	if len(info) != 2 {
+		t.Errorf("unexpected number of response fields: %d",
+			len(info))
 	}
 }
