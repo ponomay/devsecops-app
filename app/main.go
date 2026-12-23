@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -27,7 +28,18 @@ func routes() http.Handler {
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, version+"\n")
 	})
+	mux.HandleFunc("GET /info", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 
+		info := map[string]string{
+			"application": "devsecops-app",
+			"version":     version,
+		}
+
+		if err := json.NewEncoder(w).Encode(info); err != nil {
+			log.Printf("Failed to encode application info: %v", err)
+		}
+	})
 	return mux
 }
 
