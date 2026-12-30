@@ -310,6 +310,11 @@ jobs:
           docker image load --input image.tar
           docker image inspect "devsecops-app:$GITHUB_SHA" >/dev/null
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.7'
+
       - name: Assume the publisher role through GitHub OIDC
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -321,6 +326,7 @@ jobs:
           mask-aws-account-id: true
 
       - name: Push commit tag and confirm the registry digest
+        id: push
         run: |
           set -euo pipefail
           export DOCKER_CONFIG="$RUNNER_TEMP/ecr-docker"
@@ -340,6 +346,22 @@ jobs:
             exit 1
           }
           printf 'Published `%s:%s` at `%s`\n' "$REPOSITORY" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify the published image with GitHub OIDC
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKER_CONFIG: ${{ runner.temp }}/ecr-docker
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          image="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$REPOSITORY@$DIGEST"
+          cosign sign --yes "$image"
+          cosign verify \
+            --certificate-identity 'https://github.com/ponomay/devsecops-app/.github/workflows/ci.yml@refs/heads/main' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "$image" > /dev/null
+          printf 'Cosign signature verified for `%s@%s`\n' "$REPOSITORY" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove temporary registry credentials and image archive
         if: always()
